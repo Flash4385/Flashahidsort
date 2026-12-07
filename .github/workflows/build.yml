@@ -212,6 +212,7 @@ jobs:
               var hash = 0L
               var blur = 999.0
               var isDoc = false
+              var isChart = false
           }
 
           /** 100% on-device analysis. No internet, no AI API. */
@@ -270,6 +271,7 @@ jobs:
               private fun classify(p: Photo) {
                   val lp = p.path.lowercase(Locale.ROOT)
                   p.cat = when {
+                      p.isChart -> "Trading Charts"
                       "screenshot" in lp || p.name.startsWith("Screenshot", true) -> "Screenshots"
                       "whatsapp" in lp -> "WhatsApp"
                       lp.startsWith("dcim") -> if (p.isDoc) "Documents" else if (p.blur < BLUR_LIMIT) "Blurry" else "Camera"
@@ -312,6 +314,32 @@ jobs:
                   }
                   p.hash = hsh
                   bmp.recycle()
+                  detectChart(cr, p)
+              }
+
+              private val chartWords = listOf("tradingview", "metatrader", "mt4", "mt5", "binance", "chart", "candle", "forex")
+
+              /** Trading chart = uniform background + both green and red candle colours (non-camera images only). */
+              private fun detectChart(cr: ContentResolver, p: Photo) {
+                  val lp = p.path.lowercase(Locale.ROOT)
+                  if (lp.startsWith("dcim/camera")) return
+                  val key = lp + p.name.lowercase(Locale.ROOT)
+                  if (chartWords.any { it in key }) { p.isChart = true; return }
+                  val bmp = try { cr.loadThumbnail(p.uri, Size(480, 480), null) } catch (e: Exception) { return }
+                  val w = bmp.width; val h = bmp.height; val n = w * h
+                  val px = IntArray(n); bmp.getPixels(px, 0, w, 0, 0, w, h); bmp.recycle()
+                  val buckets = IntArray(512)
+                  var gr = 0; var rd = 0
+                  for (c in px) {
+                      val r = (c shr 16) and 255; val g = (c shr 8) and 255; val b = c and 255
+                      buckets[((r shr 5) shl 6) or ((g shr 5) shl 3) or (b shr 5)]++
+                      if (g > r + 40 && g > b - 5) gr++
+                      else if (r > g + 50 && r > b + 30) rd++
+                  }
+                  val bg = buckets.max().toDouble() / n
+                  val gf = gr.toDouble() / n; val rf = rd.toDouble() / n
+                  p.isChart = bg > 0.30 && gf in 0.003..0.15 && rf in 0.003..0.15 &&
+                      minOf(gf, rf) / maxOf(gf, rf) > 0.15
               }
 
               private fun lum(c: Int) = (((c shr 16) and 255) * 299 + ((c shr 8) and 255) * 587 + (c and 255) * 114) / 1000
