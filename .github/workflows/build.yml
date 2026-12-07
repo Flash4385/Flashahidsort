@@ -1,0 +1,492 @@
+name: Build APK
+on:
+  workflow_dispatch:
+  push:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Write project files
+        run: |
+          mkdir proj && cd proj
+          mkdir -p "$(dirname 'app/build.gradle.kts')"
+          cat > 'app/build.gradle.kts' <<'SGS_EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+              id("org.jetbrains.kotlin.plugin.compose")
+          }
+          android {
+              namespace = "com.shahid.gallerysorter"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.shahid.gallerysorter"
+                  minSdk = 30
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              buildFeatures { compose = true }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies {
+              implementation(platform("androidx.compose:compose-bom:2024.09.00"))
+              implementation("androidx.compose.ui:ui")
+              implementation("androidx.compose.foundation:foundation")
+              implementation("androidx.compose.material3:material3")
+              implementation("androidx.activity:activity-compose:1.9.2")
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.6")
+          }
+          SGS_EOF
+          mkdir -p "$(dirname 'app/src/main/AndroidManifest.xml')"
+          cat > 'app/src/main/AndroidManifest.xml' <<'SGS_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+              <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+              <application
+                  android:label="Smart Gallery Sorter"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:screenOrientation="portrait"
+                      android:configChanges="orientation|screenSize|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          SGS_EOF
+          mkdir -p "$(dirname 'app/src/main/java/com/shahid/gallerysorter/MainActivity.kt')"
+          cat > 'app/src/main/java/com/shahid/gallerysorter/MainActivity.kt' <<'SGS_EOF'
+          package com.shahid.gallerysorter
+
+          import android.Manifest
+          import android.content.ContentValues
+          import android.content.pm.PackageManager
+          import android.net.Uri
+          import android.os.Bundle
+          import android.provider.MediaStore
+          import androidx.activity.ComponentActivity
+          import androidx.activity.compose.setContent
+          import androidx.activity.result.IntentSenderRequest
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.compose.material3.MaterialTheme
+          import androidx.compose.material3.darkColorScheme
+          import androidx.compose.runtime.getValue
+          import androidx.compose.runtime.mutableIntStateOf
+          import androidx.compose.runtime.mutableStateOf
+          import androidx.compose.runtime.setValue
+          import androidx.lifecycle.lifecycleScope
+          import kotlinx.coroutines.launch
+          import org.json.JSONArray
+
+          class Move(val uri: Uri, val from: String, val to: String)
+
+          class MainActivity : ComponentActivity() {
+              var phase by mutableStateOf("idle")        // idle | scanning | review | done
+              var done by mutableIntStateOf(0)
+              var total by mutableIntStateOf(0)
+              var photos by mutableStateOf<List<Photo>>(emptyList())
+              var msg by mutableStateOf("")
+              var canUndo by mutableStateOf(false)
+
+              private var queue = ArrayDeque<List<Move>>()
+              private var current: List<Move> = emptyList()
+              private var undoing = false
+              private var moved = 0
+              private var log = JSONArray()
+              private val prefs by lazy { getSharedPreferences("sorter", MODE_PRIVATE) }
+
+              private val permLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+                  if (ok) startScan() else msg = "Gallery permission is needed to scan."
+              }
+              private val writeLauncher = registerForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { r ->
+                  if (r.resultCode == RESULT_OK) { applyMoves(); next() }
+                  else { msg = "Cancelled. Moved $moved photos so far."; queue.clear(); wrapUp() }
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  canUndo = JSONArray(prefs.getString("log", "[]")).length() > 0
+                  setContent { MaterialTheme(colorScheme = darkColorScheme()) { Screen(this) } }
+              }
+
+              fun onScanClick() {
+                  val perm = if (android.os.Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_IMAGES
+                             else Manifest.permission.READ_EXTERNAL_STORAGE
+                  if (checkSelfPermission(perm) == PackageManager.PERMISSION_GRANTED) startScan() else permLauncher.launch(perm)
+              }
+
+              private fun startScan() {
+                  phase = "scanning"; msg = ""; done = 0; total = 0
+                  lifecycleScope.launch {
+                      photos = Scanner.scan(this@MainActivity) { d, t -> done = d; total = t }
+                      phase = "review"
+                  }
+              }
+
+              fun organize() {
+                  val m = photos.filter { it.path != it.folder }.map { Move(it.uri, it.path, it.folder) }
+                  if (m.isEmpty()) { msg = "Everything is already organized."; return }
+                  undoing = false; moved = 0; log = JSONArray()
+                  queue = ArrayDeque(m.chunked(300)); next()
+              }
+
+              fun undo() {
+                  val arr = JSONArray(prefs.getString("log", "[]"))
+                  val m = (0 until arr.length()).map { val a = arr.getJSONArray(it); Move(Uri.parse(a.getString(0)), "", a.getString(1)) }
+                  undoing = true; moved = 0
+                  queue = ArrayDeque(m.chunked(300)); next()
+              }
+
+              // Android asks the user to approve each batch of file changes
+              private fun next() {
+                  val c = queue.removeFirstOrNull()
+                  if (c == null) { wrapUp(); return }
+                  current = c
+                  val pi = MediaStore.createWriteRequest(contentResolver, c.map { it.uri })
+                  writeLauncher.launch(IntentSenderRequest.Builder(pi.intentSender).build())
+              }
+
+              private fun applyMoves() {
+                  for (m in current) {
+                      try {
+                          val v = ContentValues().apply { put(MediaStore.MediaColumns.RELATIVE_PATH, m.to) }
+                          if (contentResolver.update(m.uri, v, null, null) > 0) {
+                              moved++
+                              if (!undoing) log.put(JSONArray().put(m.uri.toString()).put(m.from))
+                          }
+                      } catch (_: Exception) { }
+                  }
+              }
+
+              private fun wrapUp() {
+                  if (undoing) {
+                      prefs.edit().remove("log").apply(); canUndo = false
+                      msg = "Undo complete. Restored $moved photos."
+                  } else {
+                      if (log.length() > 0) { prefs.edit().putString("log", log.toString()).apply(); canUndo = true }
+                      msg = "Moved $moved photos. Nothing was deleted."
+                  }
+                  phase = "done"
+              }
+          }
+          SGS_EOF
+          mkdir -p "$(dirname 'app/src/main/java/com/shahid/gallerysorter/Scanner.kt')"
+          cat > 'app/src/main/java/com/shahid/gallerysorter/Scanner.kt' <<'SGS_EOF'
+          package com.shahid.gallerysorter
+
+          import android.content.ContentResolver
+          import android.content.ContentUris
+          import android.content.Context
+          import android.graphics.Bitmap
+          import android.net.Uri
+          import android.provider.MediaStore.Images.Media as M
+          import android.util.Size
+          import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.withContext
+          import java.security.MessageDigest
+          import java.util.Calendar
+          import java.util.Locale
+          import kotlin.math.abs
+
+          class Photo(val uri: Uri, val name: String, val path: String, val size: Long, val taken: Long) {
+              var cat = "Other"
+              var folder = ""
+              var hash = 0L
+              var blur = 999.0
+              var isDoc = false
+          }
+
+          /** 100% on-device analysis. No internet, no AI API. */
+          object Scanner {
+              private const val BLUR_LIMIT = 50.0      // lower = blurrier; raise to flag more photos
+              private val months = arrayOf("January", "February", "March", "April", "May", "June",
+                  "July", "August", "September", "October", "November", "December")
+
+              suspend fun scan(ctx: Context, onProgress: (Int, Int) -> Unit): List<Photo> = withContext(Dispatchers.IO) {
+                  val cr = ctx.contentResolver
+                  val out = ArrayList<Photo>()
+                  val proj = arrayOf(M._ID, M.DISPLAY_NAME, M.RELATIVE_PATH, M.SIZE, M.DATE_TAKEN, M.DATE_ADDED)
+                  cr.query(M.EXTERNAL_CONTENT_URI, proj, null, null, "${M.DATE_TAKEN} DESC")?.use { c ->
+                      while (c.moveToNext()) {
+                          val path = c.getString(2) ?: ""
+                          if (path.startsWith("Pictures/SmartGallery")) continue
+                          var t = c.getLong(4)
+                          if (t <= 0) t = c.getLong(5) * 1000
+                          out += Photo(ContentUris.withAppendedId(M.EXTERNAL_CONTENT_URI, c.getLong(0)),
+                              c.getString(1) ?: "", path, c.getLong(3), t)
+                      }
+                  }
+                  val total = out.size
+                  out.forEachIndexed { i, p ->
+                      analyze(cr, p); classify(p)
+                      if (i % 10 == 0) onProgress(i, total)
+                  }
+                  // exact duplicates: same size + same SHA-256 (keep the oldest, flag the rest)
+                  out.groupBy { it.size }.filter { it.value.size > 1 }.forEach { (_, g) ->
+                      val seen = HashSet<String>()
+                      for (p in g.sortedBy { it.taken }) {
+                          val d = sha(cr, p) ?: continue
+                          if (!seen.add(d)) p.cat = "Duplicates"
+                      }
+                  }
+                  // similar shots: close in time + near-identical perceptual hash
+                  val cam = out.filter { it.cat == "Camera" && it.hash != 0L }.sortedByDescending { it.taken }
+                  for (i in cam.indices) {
+                      if (cam[i].cat != "Camera") continue
+                      for (j in i + 1 until minOf(i + 8, cam.size)) {
+                          if (abs(cam[i].taken - cam[j].taken) > 120_000) break
+                          if (cam[j].cat == "Camera" && java.lang.Long.bitCount(cam[i].hash xor cam[j].hash) <= 6) cam[j].cat = "Similar"
+                      }
+                  }
+                  val cal = Calendar.getInstance()
+                  out.forEach {
+                      cal.timeInMillis = it.taken
+                      val m = cal.get(Calendar.MONTH)
+                      it.folder = "Pictures/SmartGallery/${it.cat.replace(" & ", "_").replace(' ', '_')}/" +
+                          "${cal.get(Calendar.YEAR)}/${"%02d".format(m + 1)} ${months[m]}/"
+                  }
+                  onProgress(total, total)
+                  out
+              }
+
+              private fun classify(p: Photo) {
+                  val lp = p.path.lowercase(Locale.ROOT)
+                  p.cat = when {
+                      "screenshot" in lp || p.name.startsWith("Screenshot", true) -> "Screenshots"
+                      "whatsapp" in lp -> "WhatsApp"
+                      lp.startsWith("dcim") -> if (p.isDoc) "Documents" else if (p.blur < BLUR_LIMIT) "Blurry" else "Camera"
+                      else -> "Memes & Graphics"
+                  }
+              }
+
+              private fun analyze(cr: ContentResolver, p: Photo) {
+                  val bmp = try { cr.loadThumbnail(p.uri, Size(256, 256), null) } catch (e: Exception) { return }
+                  val w = bmp.width; val h = bmp.height; val n = w * h
+                  val px = IntArray(n); bmp.getPixels(px, 0, w, 0, 0, w, h)
+                  val g = IntArray(n)
+                  var light = 0; var dark = 0; var sat = 0.0
+                  for (i in 0 until n) {
+                      val c = px[i]; val r = (c shr 16) and 255; val gg = (c shr 8) and 255; val b = c and 255
+                      val y = (r * 299 + gg * 587 + b * 114) / 1000
+                      g[i] = y
+                      if (y > 170) light++
+                      if (y < 90) dark++
+                      val mx = maxOf(r, gg, b); val mn = minOf(r, gg, b)
+                      if (mx > 0) sat += (mx - mn).toDouble() / mx
+                  }
+                  // blur = variance of the Laplacian
+                  var sum = 0.0; var sq = 0.0; var cnt = 0
+                  for (y in 1 until h - 1) for (x in 1 until w - 1) {
+                      val i = y * w + x
+                      val l = 4 * g[i] - g[i - 1] - g[i + 1] - g[i - w] - g[i + w]
+                      sum += l; sq += l.toDouble() * l; cnt++
+                  }
+                  if (cnt > 0) { val mean = sum / cnt; p.blur = sq / cnt - mean * mean }
+                  // document = mostly light page, some dark text, low colour
+                  val lf = light.toDouble() / n; val df = dark.toDouble() / n
+                  p.isDoc = lf > 0.55 && df in 0.03..0.25 && sat / n < 0.18
+                  // difference hash (9x8)
+                  val s = Bitmap.createScaledBitmap(bmp, 9, 8, true)
+                  var hsh = 0L; var bit = 0
+                  for (y in 0 until 8) for (x in 0 until 8) {
+                      if (lum(s.getPixel(x, y)) > lum(s.getPixel(x + 1, y))) hsh = hsh or (1L shl bit)
+                      bit++
+                  }
+                  p.hash = hsh
+                  bmp.recycle()
+              }
+
+              private fun lum(c: Int) = (((c shr 16) and 255) * 299 + ((c shr 8) and 255) * 587 + (c and 255) * 114) / 1000
+
+              private fun sha(cr: ContentResolver, p: Photo): String? = try {
+                  val md = MessageDigest.getInstance("SHA-256")
+                  cr.openInputStream(p.uri)?.use { s ->
+                      val buf = ByteArray(65536)
+                      while (true) { val r = s.read(buf); if (r < 0) break; md.update(buf, 0, r) }
+                  }
+                  md.digest().joinToString("") { "%02x".format(it) }
+              } catch (e: Exception) { null }
+          }
+          SGS_EOF
+          mkdir -p "$(dirname 'app/src/main/java/com/shahid/gallerysorter/Ui.kt')"
+          cat > 'app/src/main/java/com/shahid/gallerysorter/Ui.kt' <<'SGS_EOF'
+          package com.shahid.gallerysorter
+
+          import android.graphics.Bitmap
+          import android.os.Environment
+          import android.os.StatFs
+          import android.util.Size
+          import androidx.compose.foundation.Image
+          import androidx.compose.foundation.background
+          import androidx.compose.foundation.border
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.foundation.lazy.*
+          import androidx.compose.foundation.shape.RoundedCornerShape
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.*
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.draw.clip
+          import androidx.compose.ui.graphics.Brush
+          import androidx.compose.ui.graphics.Color
+          import androidx.compose.ui.graphics.asImageBitmap
+          import androidx.compose.ui.layout.ContentScale
+          import androidx.compose.ui.platform.LocalContext
+          import androidx.compose.ui.text.font.FontWeight
+          import androidx.compose.ui.unit.dp
+          import androidx.compose.ui.unit.sp
+          import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.withContext
+
+          private val Blue = Color(0xFF4F9BFF)
+          private val Sub = Color(0xFF9FB4D6)
+          private val Shape = RoundedCornerShape(22.dp)
+
+          fun fmt(b: Long) = if (b >= (1L shl 30)) "%.1f GB".format(b / 1073741824.0) else "%.0f MB".format(b / 1048576.0)
+
+          @Composable
+          fun Glass(content: @Composable ColumnScope.() -> Unit) = Column(
+              Modifier.fillMaxWidth().clip(Shape)
+                  .background(Brush.linearGradient(listOf(Color(0x335B9CFF), Color(0x0F5B9CFF))))
+                  .border(1.dp, Color(0x4D7DB4FF), Shape).padding(16.dp),
+              content = content
+          )
+
+          @Composable
+          fun Thumb(p: Photo) {
+              val ctx = LocalContext.current
+              val bmp by produceState<Bitmap?>(null, p.uri) {
+                  value = withContext(Dispatchers.IO) { runCatching { ctx.contentResolver.loadThumbnail(p.uri, Size(200, 200), null) }.getOrNull() }
+              }
+              val m = Modifier.size(68.dp).clip(RoundedCornerShape(12.dp))
+              bmp?.let { Image(it.asImageBitmap(), null, m, contentScale = ContentScale.Crop) } ?: Box(m.background(Color(0x225B9CFF)))
+          }
+
+          @Composable
+          fun Screen(a: MainActivity) {
+              val stat = remember { StatFs(Environment.getExternalStorageDirectory().path) }
+              val groups = a.photos.groupBy { it.cat }.toList().sortedByDescending { it.second.size }
+              val totalSize = a.photos.sumOf { it.size }.coerceAtLeast(1)
+              val btn = ButtonDefaults.buttonColors(containerColor = Blue, contentColor = Color.White)
+
+              LazyColumn(
+                  Modifier.fillMaxSize()
+                      .background(Brush.verticalGradient(listOf(Color(0xFF050816), Color(0xFF0B1A3A), Color(0xFF050816))))
+                      .padding(horizontal = 16.dp),
+                  verticalArrangement = Arrangement.spacedBy(14.dp)
+              ) {
+                  item {
+                      Spacer(Modifier.height(36.dp))
+                      Text("Smart Gallery Sorter 📸", color = Color.White, fontSize = 26.sp, fontWeight = FontWeight.Bold)
+                      Text("Scan, review, approve. Nothing is deleted.", color = Sub)
+                  }
+                  if (a.msg.isNotEmpty()) item { Glass { Text(a.msg, color = Color.White) } }
+
+                  item {
+                      Glass {
+                          Text("Storage", color = Sub)
+                          Text("${fmt(stat.availableBytes)} free of ${fmt(stat.totalBytes)}", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
+                          Spacer(Modifier.height(8.dp))
+                          LinearProgressIndicator(
+                              progress = { 1f - stat.availableBytes.toFloat() / stat.totalBytes },
+                              Modifier.fillMaxWidth(), color = Blue, trackColor = Color(0x33FFFFFF)
+                          )
+                      }
+                  }
+
+                  if (a.phase == "scanning") item {
+                      Glass {
+                          Text("Analysing photos… ${a.done} / ${a.total}", color = Color.White)
+                          Spacer(Modifier.height(8.dp))
+                          LinearProgressIndicator(
+                              progress = { if (a.total == 0) 0f else a.done.toFloat() / a.total },
+                              Modifier.fillMaxWidth(), color = Blue, trackColor = Color(0x33FFFFFF)
+                          )
+                      }
+                  }
+
+                  if (a.phase == "review") {
+                      item {
+                          Glass {
+                              Text("${a.photos.size} photos • ${fmt(totalSize)}", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
+                              Text("Review the suggested categories below.", color = Sub)
+                          }
+                      }
+                      items(groups) { (cat, list) ->
+                          val size = list.sumOf { it.size }
+                          Glass {
+                              Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                  Text(cat, color = Color.White, fontWeight = FontWeight.SemiBold)
+                                  Text("${list.size} • ${fmt(size)}", color = Sub)
+                              }
+                              Spacer(Modifier.height(6.dp))
+                              LinearProgressIndicator(
+                                  progress = { size.toFloat() / totalSize },
+                                  Modifier.fillMaxWidth(), color = Blue, trackColor = Color(0x33FFFFFF)
+                              )
+                              Spacer(Modifier.height(10.dp))
+                              LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) { items(list.take(8)) { Thumb(it) } }
+                          }
+                      }
+                      item {
+                          Button({ a.organize() }, Modifier.fillMaxWidth().height(54.dp), colors = btn) { Text("Approve & Organize") }
+                      }
+                  }
+
+                  if (a.phase != "scanning") item {
+                      Button({ a.onScanClick() }, Modifier.fillMaxWidth().height(54.dp), colors = if (a.phase == "review") ButtonDefaults.outlinedButtonColors() else btn) {
+                          Text(if (a.phase == "idle") "Scan Gallery" else "Scan Again")
+                      }
+                  }
+                  if (a.canUndo && a.phase != "scanning") item {
+                      OutlinedButton({ a.undo() }, Modifier.fillMaxWidth().height(50.dp)) { Text("Undo last organization") }
+                  }
+                  item { Spacer(Modifier.height(32.dp)) }
+              }
+          }
+          SGS_EOF
+          mkdir -p "$(dirname 'build.gradle.kts')"
+          cat > 'build.gradle.kts' <<'SGS_EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.20" apply false
+              id("org.jetbrains.kotlin.plugin.compose") version "2.0.20" apply false
+          }
+          SGS_EOF
+          mkdir -p "$(dirname 'gradle.properties')"
+          cat > 'gradle.properties' <<'SGS_EOF'
+          org.gradle.jvmargs=-Xmx2g
+          android.useAndroidX=true
+          kotlin.code.style=official
+          SGS_EOF
+          mkdir -p "$(dirname 'settings.gradle.kts')"
+          cat > 'settings.gradle.kts' <<'SGS_EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "SmartGallerySorter"
+          include(":app")
+          SGS_EOF
+      - name: Build debug APK
+        working-directory: proj
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SmartGallerySorter-APK
+          path: proj/app/build/outputs/apk/debug/app-debug.apk
